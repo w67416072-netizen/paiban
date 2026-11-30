@@ -3145,13 +3145,19 @@ class ProjectData:
                 item2_id = item_map.get(conn.item2, -1)
                 has_point_refs = getattr(conn, 'point1', None) is not None and getattr(conn, 'point2', None) is not None
                 if (item1_id != -1 and item2_id != -1) or has_point_refs:
+                    is_perp = bool(getattr(conn, 'is_perpendicular_to_guide', False)) or any(
+                        getattr(pt, '_guide_ref', None) is not None
+                        for pt in (getattr(conn, 'point1', None), getattr(conn, 'point2', None))
+                        if pt is not None
+                    )
                     conn_data = {
                         'type': 'VGenericConnector',
                         'item1_id': item1_id,
                         'item2_id': item2_id,
                         'connection_type': conn.connection_type if hasattr(conn, 'connection_type') else 'generic',
                         'line_width': conn.line_width if hasattr(conn, 'line_width') else 3,
-                        'line_color': conn.base_color.name() if hasattr(conn, 'base_color') else DEFAULT_LINE_COLOR
+                        'line_color': conn.base_color.name() if hasattr(conn, 'base_color') else DEFAULT_LINE_COLOR,
+                        'is_perpendicular_to_guide': is_perp
                     }
                     if getattr(conn, 'point1', None) is not None and conn.point1.point_type == 'custom':
                         if conn.point1.parent_element is None:
@@ -3501,7 +3507,11 @@ class ProjectData:
                 if point2 is None and conn_data.get('point2_default') and item2 is not None:
                     point2 = getattr(item2, 'connection_point', None)
                 if (item1 is not None and item2 is not None) or (point1 is not None and point2 is not None):
-                    conn = VGenericConnector(item1, item2, connection_type, line_width, point1, point2, line_color=line_color)
+                    conn = VGenericConnector(
+                        item1, item2, connection_type, line_width, point1, point2,
+                        line_color=line_color,
+                        is_perpendicular_to_guide=bool(conn_data.get('is_perpendicular_to_guide', False))
+                    )
                     scene.addItem(conn)
                     scene.image_text_connectors.append(conn)
                     for point in (point1, point2):
@@ -4809,6 +4819,14 @@ class ConnectionPoint(QGraphicsEllipseItem):
 class BaseLineConnector(QGraphicsPathItem):
     """连接线公共基类：统一管理线宽、颜色、悬停高亮、选中绘制与右键样式菜单。"""
 
+    def _preferred_cap_style(self):
+        if getattr(self, 'is_perpendicular_to_guide', False):
+            return Qt.PenCapStyle.FlatCap
+        for pt in (getattr(self, 'point1', None), getattr(self, 'point2', None)):
+            if pt is not None and getattr(pt, '_guide_ref', None) is not None:
+                return Qt.PenCapStyle.FlatCap
+        return Qt.PenCapStyle.SquareCap
+
     def _init_connector_style(self, line_width, default_color, z_value, line_color=None):
         self.line_width = line_width if line_width is not None else DEFAULT_LINE_WIDTH
         self.base_color = parse_connector_color(line_color) if line_color is not None else QColor(default_color)
@@ -4816,6 +4834,7 @@ class BaseLineConnector(QGraphicsPathItem):
         pen = QPen(self.base_color)
         pen.setWidth(self.line_width)
         pen.setStyle(Qt.PenStyle.SolidLine)
+        pen.setCapStyle(self._preferred_cap_style())
         self.setPen(pen)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
@@ -4842,6 +4861,7 @@ class BaseLineConnector(QGraphicsPathItem):
         pen = QPen(QColor(255, 150, 0, 255))  # 橙色高亮
         pen.setWidth(self.line_width + 1)
         pen.setStyle(Qt.PenStyle.SolidLine)
+        pen.setCapStyle(self._preferred_cap_style())
         self.setPen(pen)
         super().hoverEnterEvent(event)
 
@@ -4850,6 +4870,7 @@ class BaseLineConnector(QGraphicsPathItem):
         pen = QPen(self.base_color)
         pen.setWidth(self.line_width)
         pen.setStyle(Qt.PenStyle.SolidLine)
+        pen.setCapStyle(self._preferred_cap_style())
         self.setPen(pen)
         super().hoverLeaveEvent(event)
 
@@ -4857,13 +4878,16 @@ class BaseLineConnector(QGraphicsPathItem):
         """绘制连接线，选中时显示高亮"""
         if self.scene() and self.scene().config_manager.get('bg_above_connectors', False):
             return
+        cap = self._preferred_cap_style()
         if self.isSelected():
             pen = QPen(QColor(255, 140, 0), self.line_width + 2, Qt.PenStyle.SolidLine)
+            pen.setCapStyle(cap)
             self.setPen(pen)
         else:
             pen = QPen(self.base_color)
             pen.setWidth(self.line_width)
             pen.setStyle(Qt.PenStyle.SolidLine)
+            pen.setCapStyle(cap)
             self.setPen(pen)
         super().paint(painter, option, widget)
 
@@ -4920,13 +4944,14 @@ class BaseLineConnector(QGraphicsPathItem):
 class VGenericConnector(BaseLineConnector):
     """通用连接线 - 支持任意两个元素之间的连接"""
     def __init__(self, item1, item2, connection_type="generic", line_width=None,
-                 point1=None, point2=None, line_color=None):
+                 point1=None, point2=None, line_color=None, is_perpendicular_to_guide=False):
         super().__init__()
         self.item1 = item1
         self.item2 = item2
         self.point1 = point1
         self.point2 = point2
         self.connection_type = connection_type  # "image-image", "text-text", "generic"
+        self.is_perpendicular_to_guide = bool(is_perpendicular_to_guide)
         self._init_connector_style(line_width, QColor(255, 0, 0, 200), 50, line_color)
 
     # --- 新增：重写 shape 方法以扩大点击区域 ---
@@ -4998,15 +5023,17 @@ class VGenericConnector(BaseLineConnector):
         # 根据相对位置调整控制点
         dx = anchor2.x() - anchor1.x()
         dy = anchor2.y() - anchor1.y()
-        
-        if abs(dx) > abs(dy):  # 水平方向为主
-            ctrl1 = anchor1 + QPointF(curve_offset if dx > 0 else -curve_offset, 0)
-            ctrl2 = anchor2 - QPointF(curve_offset if dx > 0 else -curve_offset, 0)
-        else:  # 垂直方向为主
-            ctrl1 = anchor1 + QPointF(0, curve_offset if dy > 0 else -curve_offset)
-            ctrl2 = anchor2 - QPointF(0, curve_offset if dy > 0 else -curve_offset)
-        
-        path.cubicTo(ctrl1, ctrl2, anchor2)
+
+        if abs(dx) < 0.01 or abs(dy) < 0.01:
+            path.lineTo(anchor2)
+        else:
+            if abs(dx) > abs(dy):  # 水平方向为主
+                ctrl1 = anchor1 + QPointF(curve_offset if dx > 0 else -curve_offset, 0)
+                ctrl2 = anchor2 - QPointF(curve_offset if dx > 0 else -curve_offset, 0)
+            else:  # 垂直方向为主
+                ctrl1 = anchor1 + QPointF(0, curve_offset if dy > 0 else -curve_offset)
+                ctrl2 = anchor2 - QPointF(0, curve_offset if dy > 0 else -curve_offset)
+            path.cubicTo(ctrl1, ctrl2, anchor2)
         self.setPath(path)
     
     def get_connection_point(self, item):
@@ -10739,7 +10766,8 @@ class LayoutScene(QGraphicsScene):
             self.config_manager.get('default_line_width', DEFAULT_LINE_WIDTH),
             source_point,
             foot_point,
-            line_color=self.config_manager.get('default_line_color', DEFAULT_LINE_COLOR)
+            line_color=self.config_manager.get('default_line_color', DEFAULT_LINE_COLOR),
+            is_perpendicular_to_guide=True
         )
         return AddPerpendicularToGuideCommand(self, conn, foot_point, created_new_point=created_new)
 
@@ -11092,6 +11120,7 @@ class LayoutScene(QGraphicsScene):
                     scale = max(0.001, abs(self.views()[0].transform().m11()))
                 r_scene = 5.5 / scale
                 dash_pen = QPen(QColor(0, 175, 85, 235), 2.5, Qt.PenStyle.DashLine)
+                dash_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
                 dash_pen.setCosmetic(True)
                 pt_pen = QPen(QColor(255, 255, 255), 2)
                 pt_pen.setCosmetic(True)
