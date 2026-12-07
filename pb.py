@@ -14667,93 +14667,268 @@ class LayoutView(QGraphicsView):
 # --- Main Window ---
 
 
+class _ExcelCellEdit(QTextEdit):
+    """Excel 风格单元格多行编辑器：Enter 提交，Alt+Enter 换行，Esc 取消"""
+
+    def __init__(self, parent=None, on_commit=None, on_cancel=None):
+        super().__init__(parent)
+        self._on_commit = on_commit
+        self._on_cancel = on_cancel
+        self.setAcceptRichText(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet(
+            "QTextEdit { background: #ffffff; color: #1f2937; border: 2px solid #217346; padding: 2px 4px; }"
+        )
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        mods = event.modifiers()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier):
+                super().keyPressEvent(event)
+                return
+            if self._on_commit:
+                self._on_commit(self)
+            return
+        if key == Qt.Key.Key_Escape:
+            if self._on_cancel:
+                self._on_cancel(self)
+            return
+        super().keyPressEvent(event)
+
+
+class _ExcelCellDelegate(QStyledItemDelegate):
+    """支持多行文本与 Excel 快捷键的单元格编辑代理"""
+
+    def createEditor(self, parent, option, index):
+        editor = _ExcelCellEdit(
+            parent,
+            on_commit=self._commit_editor,
+            on_cancel=self._cancel_editor,
+        )
+        editor.setFont(option.font)
+        return editor
+
+    def _commit_editor(self, editor):
+        self.commitData.emit(editor)
+        self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+
+    def _cancel_editor(self, editor):
+        self.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.RevertModelCache)
+
+    def setEditorData(self, editor, index):
+        val = index.model().data(index, Qt.ItemDataRole.EditRole)
+        editor.setPlainText("" if val is None else str(val))
+        cursor = editor.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        editor.setTextCursor(cursor)
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.toPlainText(), Qt.ItemDataRole.EditRole)
+
+    def updateEditorGeometry(self, editor, option, index):
+        rect = QRect(option.rect)
+        if rect.height() < 56:
+            rect.setHeight(56)
+        editor.setGeometry(rect)
+
+
 class ExcelPreviewDialog(QDialog):
-    """Excel数据预览对话框 - 支持编辑、保存和直接导入"""
-    
+    """Excel数据预览对话框 - 仿 Excel 网格与编辑栏，支持编辑、保存和直接导入"""
+
+    _COL_LETTERS = ("A", "B", "C", "D", "E")
+    _COL_HEADERS = ("A · 辈分", "B · t1(A组)", "C · t2(C组)", "D · t3(B组)", "E · d(D组)")
+    _DEFAULT_COL_WIDTHS = (82, 115, 165, 450, 220)
+
     def __init__(self, parent, records, excel_path):
         super().__init__(parent)
         self.records = records
         self.excel_path = excel_path
         self.should_import = False
         self.direct_import = False
-        
+        self._syncing_formula_bar = False
+        self._formula_expanded = False
+
         self.setWindowTitle("Excel数据预览")
-        self.setMinimumSize(900, 550)
-        self.resize(1100, 650)
-        
+        self.setMinimumSize(940, 580)
+        self.resize(1160, 700)
+
         self._build_ui()
-    
+
+    def _make_cell_item(self, text):
+        val = "" if text is None else str(text)
+        item = QTableWidgetItem(val)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        if val:
+            item.setToolTip(val)
+        return item
+
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        
+        layout.setSpacing(6)
+        layout.setContentsMargins(10, 10, 10, 10)
+
         # 顶部工具栏
         toolbar = QHBoxLayout()
-        info_label = QLabel(f"共识别到 {len(self.records)} 条记录，可直接编辑表格内容")
-        info_label.setStyleSheet("color: #333; font-weight: bold; padding: 5px;")
+        info_label = QLabel(f"共识别到 {len(self.records)} 条记录（单击选中单元格，双击或上方编辑栏修改，Alt+Enter 换行）")
+        info_label.setStyleSheet("color: #333; font-weight: bold; padding: 3px 2px;")
         toolbar.addWidget(info_label)
         toolbar.addStretch()
-        
-        # 添加行按钮
+
+        btn_auto_height = QPushButton("自动适配行高")
+        btn_auto_height.setFixedWidth(96)
+        btn_auto_height.clicked.connect(self._sync_row_heights)
+        toolbar.addWidget(btn_auto_height)
+
         btn_add_row = QPushButton("+ 添加行")
         btn_add_row.setFixedWidth(80)
         btn_add_row.clicked.connect(self._add_row)
         toolbar.addWidget(btn_add_row)
-        
-        # 删除行按钮
+
         btn_delete_row = QPushButton("- 删除行")
         btn_delete_row.setFixedWidth(80)
         btn_delete_row.clicked.connect(self._delete_row)
         toolbar.addWidget(btn_delete_row)
-        
+
         layout.addLayout(toolbar)
-        
-        # 创建可编辑表格
+
+        # Excel 风格名称框 + 内容编辑栏（Formula Bar）
+        formula_bar = QHBoxLayout()
+        formula_bar.setSpacing(4)
+
+        self.lbl_cell_ref = QLabel("A2")
+        self.lbl_cell_ref.setFixedWidth(56)
+        self.lbl_cell_ref.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_cell_ref.setStyleSheet(
+            "QLabel { background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 3px; "
+            "color: #111827; font-weight: bold; padding: 4px; }"
+        )
+        formula_bar.addWidget(self.lbl_cell_ref, 0, Qt.AlignmentFlag.AlignTop)
+
+        fx_lbl = QLabel("fx")
+        fx_lbl.setFixedWidth(26)
+        fx_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        fx_lbl.setStyleSheet("color: #6b7280; font-style: italic; font-weight: bold; padding-top: 5px;")
+        formula_bar.addWidget(fx_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.formula_edit = QTextEdit()
+        self.formula_edit.setAcceptRichText(False)
+        self.formula_edit.setPlaceholderText("选中任意单元格后，这里将完整显示并可直接编辑单元格内容...")
+        self.formula_edit.setFixedHeight(54)
+        self.formula_edit.setStyleSheet(
+            "QTextEdit { background: #ffffff; border: 1px solid #d1d5db; border-radius: 3px; "
+            "padding: 4px 6px; color: #111827; }"
+            "QTextEdit:focus { border: 1px solid #217346; }"
+        )
+        self.formula_edit.textChanged.connect(self._on_formula_bar_changed)
+        formula_bar.addWidget(self.formula_edit, 1)
+
+        self.btn_toggle_formula = QPushButton("展开")
+        self.btn_toggle_formula.setFixedSize(46, 28)
+        self.btn_toggle_formula.setToolTip("展开或收起顶部编辑栏高度")
+        self.btn_toggle_formula.clicked.connect(self._toggle_formula_bar_height)
+        formula_bar.addWidget(self.btn_toggle_formula, 0, Qt.AlignmentFlag.AlignTop)
+
+        layout.addLayout(formula_bar)
+
+        # 创建 Excel 风格可编辑表格
         self.table = QTableWidget()
         self.table.setColumnCount(5)
-        self.table.setHorizontalHeaderLabels(["辈分", "t1(A组)", "t2(C组)", "t3(B组)", "d(D组)"])
+        self.table.setHorizontalHeaderLabels(list(self._COL_HEADERS))
         self.table.setRowCount(len(self.records))
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectItems)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setWordWrap(True)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.table.setShowGrid(True)
+        self.table.setAlternatingRowColors(False)
+        self.table.setItemDelegate(_ExcelCellDelegate(self.table))
+        self.table.setStyleSheet("""
+            QTableWidget {
+                background-color: #ffffff;
+                gridline-color: #d4d4d4;
+                border: 1px solid #c5c5c5;
+                selection-background-color: #e8f3ec;
+                selection-color: #111827;
+            }
+            QTableWidget::item {
+                padding: 4px 6px;
+            }
+            QTableWidget::item:selected {
+                background-color: #e8f3ec;
+                color: #111827;
+                border: 1px solid #217346;
+            }
+            QHeaderView::section {
+                background-color: #f3f3f3;
+                color: #333333;
+                font-weight: bold;
+                border: none;
+                border-right: 1px solid #d4d4d4;
+                border-bottom: 1px solid #c5c5c5;
+                padding: 5px 6px;
+            }
+            QTableCornerButton::section {
+                background-color: #f3f3f3;
+                border: none;
+                border-right: 1px solid #d4d4d4;
+                border-bottom: 1px solid #c5c5c5;
+            }
+        """)
+
         # 填充数据
         for row_idx, record in enumerate(self.records):
-            self.table.setItem(row_idx, 0, QTableWidgetItem(record['generation']))
-            self.table.setItem(row_idx, 1, QTableWidgetItem(record['t1']))
-            self.table.setItem(row_idx, 2, QTableWidgetItem(record['t2']))
-            self.table.setItem(row_idx, 3, QTableWidgetItem(record['t3']))
+            self.table.setItem(row_idx, 0, self._make_cell_item(record['generation']))
+            self.table.setItem(row_idx, 1, self._make_cell_item(record['t1']))
+            self.table.setItem(row_idx, 2, self._make_cell_item(record['t2']))
+            self.table.setItem(row_idx, 3, self._make_cell_item(record['t3']))
             d_texts = ' | '.join(record.get('d', []))
-            self.table.setItem(row_idx, 4, QTableWidgetItem(d_texts))
-        
-        # 设置列宽模式
+            self.table.setItem(row_idx, 4, self._make_cell_item(d_texts))
+
+        # 允许像 Excel 一样自由拖拽列宽与行高，并设置合理的默认列宽
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)  # 辈分列自适应
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)  # t1列拉伸
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)  # t2列拉伸
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)  # t3列拉伸
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)  # d列拉伸
-        
-        layout.addWidget(self.table)
-        
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        for col_idx, w in enumerate(self._DEFAULT_COL_WIDTHS):
+            self.table.setColumnWidth(col_idx, w)
+        vheader = self.table.verticalHeader()
+        vheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        vheader.setDefaultSectionSize(28)
+        vheader.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        vheader.setMinimumWidth(40)
+
+        self.table.currentCellChanged.connect(self._on_current_cell_changed)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        header.sectionResized.connect(self._schedule_row_height_sync)
+
+        layout.addWidget(self.table, 1)
+
+        # 初次适配行高，并默认聚焦第一个单元格
+        self._sync_row_heights()
+        if self.table.rowCount() > 0:
+            self.table.setCurrentCell(0, 0)
+
         # 底部说明
-        hint = QLabel("提示：可直接在表格中编辑数据。d(D组)列中多个值请用 | 分隔。")
-        hint.setStyleSheet("color: #666; font-size: 11px; padding: 5px;")
+        hint = QLabel("提示：像 Excel 一样可拖拽列宽/行高，选中单元格后可在上方编辑栏查看和修改完整文字；d(D组)多个值请用 | 分隔。")
+        hint.setStyleSheet("color: #666; font-size: 11px; padding: 3px 2px;")
         layout.addWidget(hint)
-        
+
         # 按钮组
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
-        
-        # 保存到Excel按钮
+
         btn_save_excel = QPushButton("保存到Excel")
         btn_save_excel.setFixedWidth(120)
         btn_save_excel.clicked.connect(self._save_to_excel)
         btn_layout.addWidget(btn_save_excel)
-        
-        # 保存并导入按钮
+
         btn_save_import = QPushButton("直接导入画布")
         btn_save_import.setFixedWidth(120)
         btn_save_import.setStyleSheet("""
             QPushButton {
-                background-color: #0078d4;
+                background-color: #217346;
                 color: white;
                 border: none;
                 border-radius: 4px;
@@ -14761,27 +14936,95 @@ class ExcelPreviewDialog(QDialog):
                 font-weight: bold;
             }
             QPushButton:hover {
-                background-color: #106ebe;
+                background-color: #185c37;
             }
         """)
         btn_save_import.clicked.connect(self._save_and_import)
         btn_layout.addWidget(btn_save_import)
-        
-        # 关闭按钮
+
         btn_close = QPushButton("关闭")
         btn_close.setFixedWidth(80)
         btn_close.clicked.connect(self.reject)
         btn_layout.addWidget(btn_close)
-        
+
         layout.addLayout(btn_layout)
-    
+
+    def _toggle_formula_bar_height(self):
+        self._formula_expanded = not self._formula_expanded
+        self.formula_edit.setFixedHeight(140 if self._formula_expanded else 54)
+        self.btn_toggle_formula.setText("收起" if self._formula_expanded else "展开")
+
+    def _schedule_row_height_sync(self, *_args):
+        QTimer.singleShot(0, self._sync_row_heights)
+
+    def _sync_row_heights(self):
+        self.table.resizeRowsToContents()
+        for r in range(self.table.rowCount()):
+            h = self.table.rowHeight(r)
+            if h < 28:
+                self.table.setRowHeight(r, 28)
+
+    def _on_current_cell_changed(self, row, col, _prev_row, _prev_col):
+        if row < 0 or col < 0:
+            self.lbl_cell_ref.setText("-")
+            self._syncing_formula_bar = True
+            self.formula_edit.setPlainText("")
+            self._syncing_formula_bar = False
+            return
+        col_letter = self._COL_LETTERS[col] if col < len(self._COL_LETTERS) else str(col + 1)
+        self.lbl_cell_ref.setText(f"{col_letter}{row + 2}")
+        item = self.table.item(row, col)
+        text = item.text() if item else ""
+        if self.formula_edit.toPlainText() != text:
+            self._syncing_formula_bar = True
+            self.formula_edit.setPlainText(text)
+            self._syncing_formula_bar = False
+
+    def _on_formula_bar_changed(self):
+        if self._syncing_formula_bar:
+            return
+        row = self.table.currentRow()
+        col = self.table.currentColumn()
+        if row < 0 or col < 0:
+            return
+        new_text = self.formula_edit.toPlainText()
+        item = self.table.item(row, col)
+        if item is None:
+            item = self._make_cell_item(new_text)
+            self.table.setItem(row, col, item)
+        elif item.text() != new_text:
+            self._syncing_formula_bar = True
+            item.setText(new_text)
+            item.setToolTip(new_text)
+            self._syncing_formula_bar = False
+            self.table.resizeRowToContents(row)
+            if self.table.rowHeight(row) < 28:
+                self.table.setRowHeight(row, 28)
+
+    def _on_table_item_changed(self, item):
+        if item is None:
+            return
+        text = item.text()
+        item.setToolTip(text)
+        if not self._syncing_formula_bar:
+            if item.row() == self.table.currentRow() and item.column() == self.table.currentColumn():
+                if self.formula_edit.toPlainText() != text:
+                    self._syncing_formula_bar = True
+                    self.formula_edit.setPlainText(text)
+                    self._syncing_formula_bar = False
+            self.table.resizeRowToContents(item.row())
+            if self.table.rowHeight(item.row()) < 28:
+                self.table.setRowHeight(item.row(), 28)
+
     def _add_row(self):
         """添加新行"""
         row_count = self.table.rowCount()
         self.table.insertRow(row_count)
         # 初始化空单元格
         for col in range(5):
-            self.table.setItem(row_count, col, QTableWidgetItem(""))
+            self.table.setItem(row_count, col, self._make_cell_item(""))
+        self.table.setRowHeight(row_count, 28)
+        self.table.setCurrentCell(row_count, 0)
     
     def _delete_row(self):
         """删除选中的行"""
@@ -15409,10 +15652,22 @@ class FamilyTreeImportDialog(QDialog):
             normalized = name[:closing + 1] if suffix.isdigit() else name
             return normalized_header_map.get(normalized)
 
+        def col_letter_to_index(col_spec):
+            s = cell_text(col_spec).upper()
+            if not s or not s.isalpha() or len(s) > 3:
+                return None
+            idx_val = 0
+            for ch in s:
+                idx_val = idx_val * 26 + (ord(ch) - ord('A') + 1)
+            return idx_val - 1
+
         def get_column_index(user_col, fallback_aliases):
-            """用户指定列优先，否则按别名表匹配。"""
+            """用户指定列优先（支持表头名或列字母），否则按别名表匹配。"""
             if user_col:
                 idx = find_header_index(user_col)
+                if idx is not None:
+                    return idx
+                idx = col_letter_to_index(user_col)
                 if idx is not None:
                     return idx
             for name in fallback_aliases:
@@ -15426,12 +15681,12 @@ class FamilyTreeImportDialog(QDialog):
                 return ''
             return cell_text(row[col_idx])
 
-        # 识别列索引（用户映射优先，否则用内置别名兜底）
-        gen_idx = get_column_index(col_map.get('generation'), ['辈分', '代数', '分类'])
-        t1_idx  = get_column_index(col_map.get('t1'),         ['t1', 't1(a组)', 't1（a组）'])
-        t2_idx  = get_column_index(col_map.get('t2'),         ['t2', 't2(c组)', 't2（c组）'])
-        t3_idx  = get_column_index(col_map.get('t3'),         ['t3', 't3(b组)', 't3（b组）'])
-        d_idx   = get_column_index(col_map.get('d'),          ['d', 'd(d组)', 'd（d组）'])
+        # 识别列索引（用户映射优先，否则用内置别名兜底，与正式导入保持一致）
+        gen_idx = get_column_index(col_map.get('generation'), ['辈分', '代数', '分类', 'generation'])
+        t1_idx  = get_column_index(col_map.get('t1'),         ['t1', 't1(a组)', 't1（a组）', '主文字', '正文'])
+        t2_idx  = get_column_index(col_map.get('t2'),         ['t2', 't2(c组)', 't2（c组）', '副文字1'])
+        t3_idx  = get_column_index(col_map.get('t3'),         ['t3', 't3(b组)', 't3（b组）', '副文字2'])
+        d_idx   = get_column_index(col_map.get('d'),          ['d', 'd(d组)', 'd（d组）', 'd组'])
         
         processed_records = []
         
