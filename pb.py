@@ -14742,20 +14742,24 @@ class ExcelPreviewDialog(QDialog):
     _COL_HEADERS = ("A · 辈分", "B · t1(A组)", "C · t2(C组)", "D · t3(B组)", "E · d(D组)")
     _DEFAULT_COL_WIDTHS = (82, 115, 165, 450, 220)
 
-    def __init__(self, parent, records, excel_path):
+    def __init__(self, parent, records, excel_path, col_indices=None):
         super().__init__(parent)
         self.records = records
         self.excel_path = excel_path
+        self.col_indices = dict(col_indices) if isinstance(col_indices, dict) else {}
         self.should_import = False
         self.direct_import = False
         self._syncing_formula_bar = False
         self._formula_expanded = False
+        self._modified = False
+        self._initializing_table = True
 
         self.setWindowTitle("Excel数据预览")
         self.setMinimumSize(940, 580)
         self.resize(1160, 700)
 
         self._build_ui()
+        self._initializing_table = False
 
     def _make_cell_item(self, text):
         val = "" if text is None else str(text)
@@ -14917,12 +14921,11 @@ class ExcelPreviewDialog(QDialog):
 
         # 按钮组
         btn_layout = QHBoxLayout()
+        self.chk_auto_save_excel = QCheckBox("修改后自动保存回原 Excel")
+        self.chk_auto_save_excel.setChecked(True)
+        self.chk_auto_save_excel.setToolTip("勾选后，若有内容修改，点「直接导入画布」或「关闭」时会自动把修改写回当前 Excel 文件")
+        btn_layout.addWidget(self.chk_auto_save_excel)
         btn_layout.addStretch()
-
-        btn_save_excel = QPushButton("保存到Excel")
-        btn_save_excel.setFixedWidth(120)
-        btn_save_excel.clicked.connect(self._save_to_excel)
-        btn_layout.addWidget(btn_save_excel)
 
         btn_save_import = QPushButton("直接导入画布")
         btn_save_import.setFixedWidth(120)
@@ -14944,7 +14947,7 @@ class ExcelPreviewDialog(QDialog):
 
         btn_close = QPushButton("关闭")
         btn_close.setFixedWidth(80)
-        btn_close.clicked.connect(self.reject)
+        btn_close.clicked.connect(self._on_close_clicked)
         btn_layout.addWidget(btn_close)
 
         layout.addLayout(btn_layout)
@@ -14997,9 +15000,17 @@ class ExcelPreviewDialog(QDialog):
             item.setText(new_text)
             item.setToolTip(new_text)
             self._syncing_formula_bar = False
+            self._mark_modified()
             self.table.resizeRowToContents(row)
             if self.table.rowHeight(row) < 28:
                 self.table.setRowHeight(row, 28)
+
+    def _mark_modified(self):
+        if self._initializing_table:
+            return
+        if not self._modified:
+            self._modified = True
+            self.setWindowTitle("Excel数据预览 *")
 
     def _on_table_item_changed(self, item):
         if item is None:
@@ -15007,6 +15018,7 @@ class ExcelPreviewDialog(QDialog):
         text = item.text()
         item.setToolTip(text)
         if not self._syncing_formula_bar:
+            self._mark_modified()
             if item.row() == self.table.currentRow() and item.column() == self.table.currentColumn():
                 if self.formula_edit.toPlainText() != text:
                     self._syncing_formula_bar = True
@@ -15025,6 +15037,7 @@ class ExcelPreviewDialog(QDialog):
             self.table.setItem(row_count, col, self._make_cell_item(""))
         self.table.setRowHeight(row_count, 28)
         self.table.setCurrentCell(row_count, 0)
+        self._mark_modified()
     
     def _delete_row(self):
         """删除选中的行"""
@@ -15042,6 +15055,7 @@ class ExcelPreviewDialog(QDialog):
         if reply == QMessageBox.StandardButton.Yes:
             for row in sorted(selected_rows, reverse=True):
                 self.table.removeRow(row)
+            self._mark_modified()
     
     def get_edited_records(self):
         """获取编辑后的记录"""
@@ -15077,78 +15091,141 @@ class ExcelPreviewDialog(QDialog):
         
         return edited_records
     
-    def _save_to_excel(self):
-        """保存编辑后的数据到新的Excel文件"""
-        save_path, _ = QFileDialog.getSaveFileName(
-            self, "保存Excel文件",
-            self.excel_path.replace('.xlsx', '_编辑后.xlsx'),
-            "Excel 文件 (*.xlsx)"
-        )
-        
-        if not save_path:
-            return
-        
-        try:
-            import openpyxl
-            from openpyxl import Workbook
-            
-            wb = Workbook()
-            ws = wb.active
-            ws.title = "处理后数据"
-            
-            # 写入表头
-            ws.append(['辈分', '名称', '组'])
-            
-            # 写入数据 - 将处理后的数据还原成原始格式
-            edited_records = self.get_edited_records()
-            for record in edited_records:
-                generation = record['generation']
-                
-                # 写入a组（t1）
-                if record['t1']:
-                    ws.append([generation, record['t1'], 'a'])
-                
-                # 写入c组（t2）
-                if record['t2']:
-                    ws.append([generation, record['t2'], 'c'])
-                
-                # 写入b组（t3）
-                if record['t3']:
-                    ws.append([generation, record['t3'], 'b'])
-                
-                # 写入d组（可多个）
-                for d_item in record.get('d', []):
-                    if d_item:
-                        ws.append([generation, d_item, 'd'])
-            
-            wb.save(save_path)
-            ToastNotification.notify(f"保存成功\n数据已保存到：{save_path}", "✅", 4000)
-            
-        except Exception as e:
-            QMessageBox.critical(self, "保存失败", f"保存Excel文件失败：\n{e}")
-    
-    def _save_and_import(self):
-        """保存并直接导入到画布"""
-        # 提示用户：将使用当前编辑的数据导入
+    def _save_back_to_source_excel(self, for_import=False):
+        """将预览中的修改自动回写到当前要导入的原 .xlsx 文件中，返回 True 表示可继续后续操作"""
+        if not self._modified or not self.chk_auto_save_excel.isChecked():
+            return True
+        if not self.excel_path or not os.path.exists(self.excel_path):
+            return True
+        if not self.excel_path.lower().endswith('.xlsx'):
+            QMessageBox.warning(
+                self, "无法自动回写",
+                "仅支持自动保存回 .xlsx 格式文件，当前文件不是 .xlsx，本次修改将仅用于当前导入。"
+            )
+            return True
+
         edited_records = self.get_edited_records()
-        
+        default_headers = {
+            'generation': '辈分',
+            't1': 't1(A组)',
+            't2': 't2(C组)',
+            't3': 't3(B组)',
+            'd': 'd(D组)',
+        }
+        field_order = ('generation', 't1', 't2', 't3', 'd')
+
+        while True:
+            try:
+                import openpyxl
+                wb = openpyxl.load_workbook(self.excel_path)
+                ws = wb.active
+
+                # 确定 5 个字段对应的 1-based 列号，保留原表第 1 行表头与其他工作表
+                col_nums = {}
+                next_new_col = max(ws.max_column, 0) + 1
+                has_any_header = any(
+                    ws.cell(row=1, column=c).value is not None
+                    for c in range(1, max(ws.max_column, 1) + 1)
+                )
+                if not has_any_header:
+                    for i, f_key in enumerate(field_order, start=1):
+                        ws.cell(row=1, column=i, value=default_headers[f_key])
+                        col_nums[f_key] = i
+                else:
+                    for i, f_key in enumerate(field_order):
+                        idx0 = self.col_indices.get(f_key)
+                        if idx0 is not None and idx0 >= 0:
+                            col_nums[f_key] = idx0 + 1
+                        else:
+                            # 仅当用户填写了该列数据时，才在末尾补表头列
+                            has_val = any(
+                                (bool(r.get('d')) if f_key == 'd' else bool(r.get(f_key)))
+                                for r in edited_records
+                            )
+                            if has_val:
+                                ws.cell(row=1, column=next_new_col, value=default_headers[f_key])
+                                col_nums[f_key] = next_new_col
+                                self.col_indices[f_key] = next_new_col - 1
+                                next_new_col += 1
+
+                old_max_row = ws.max_row
+                for idx, rec in enumerate(edited_records):
+                    excel_row = idx + 2
+                    if 'generation' in col_nums:
+                        ws.cell(row=excel_row, column=col_nums['generation'], value=rec['generation'])
+                    if 't1' in col_nums:
+                        ws.cell(row=excel_row, column=col_nums['t1'], value=rec['t1'])
+                    if 't2' in col_nums:
+                        ws.cell(row=excel_row, column=col_nums['t2'], value=rec['t2'])
+                    if 't3' in col_nums:
+                        ws.cell(row=excel_row, column=col_nums['t3'], value=rec['t3'])
+                    if 'd' in col_nums:
+                        ws.cell(row=excel_row, column=col_nums['d'], value=' | '.join(rec.get('d', [])))
+
+                new_last_row = len(edited_records) + 1
+                if old_max_row > new_last_row:
+                    ws.delete_rows(new_last_row + 1, old_max_row - new_last_row)
+
+                wb.save(self.excel_path)
+                self._modified = False
+                self.setWindowTitle("Excel数据预览")
+                ToastNotification.notify(
+                    f"已自动同步保存到原 Excel：{os.path.basename(self.excel_path)}",
+                    "✅",
+                    3200
+                )
+                return True
+            except PermissionError:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Excel 文件被占用")
+                box.setText(
+                    f"无法自动保存到原 Excel 文件（文件正被 WPS / Excel 打开）：\n{os.path.basename(self.excel_path)}\n\n"
+                    "请先关闭该 Excel 文件后点击「重试」。"
+                )
+                btn_retry = box.addButton("重试", QMessageBox.ButtonRole.AcceptRole)
+                skip_label = "跳过保存，仅导入画布" if for_import else "不保存直接关闭"
+                btn_skip = box.addButton(skip_label, QMessageBox.ButtonRole.DestructiveRole)
+                btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_retry)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked == btn_retry:
+                    continue
+                if clicked == btn_skip:
+                    return True
+                return False
+            except Exception as e:
+                QMessageBox.critical(self, "自动保存失败", f"回写原 Excel 文件失败：\n{e}")
+                return False
+
+    def _on_close_clicked(self):
+        if self._modified and self.chk_auto_save_excel.isChecked():
+            if not self._save_back_to_source_excel(for_import=False):
+                return
+        self.reject()
+
+    def closeEvent(self, event):
+        if not self.should_import and self._modified and self.chk_auto_save_excel.isChecked():
+            if not self._save_back_to_source_excel(for_import=False):
+                event.ignore()
+                return
+        super().closeEvent(event)
+
+    def _save_and_import(self):
+        """自动同步回原 Excel（如有改动）并直接导入到画布"""
+        edited_records = self.get_edited_records()
+
         if not edited_records:
             QMessageBox.warning(self, "无法导入", "没有有效的数据记录")
             return
-        
-        reply = QMessageBox.question(
-            self, "确认导入",
-            f"将使用当前表格中的 {len(edited_records)} 条记录导入到画布。\n\n"
-            "提示：如需保存编辑后的数据到Excel文件，请先点击'保存到Excel'按钮。\n\n"
-            "是否继续导入？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes
-        )
-        
-        if reply == QMessageBox.StandardButton.Yes:
-            self.should_import = True
-            self.direct_import = True
-            self.accept()
+
+        if not self._save_back_to_source_excel(for_import=True):
+            return
+
+        self.should_import = True
+        self.direct_import = True
+        self.accept()
 
 
 class ExcelColumnMapDialog(QDialog):
@@ -15597,14 +15674,14 @@ class FamilyTreeImportDialog(QDialog):
             return
         
         # 每一行 Excel 数据对应一条记录。
-        processed_records = self._process_excel_rows_direct(rows)
+        processed_records, col_indices = self._process_excel_rows_direct(rows, return_col_indices=True)
         
         if not processed_records:
             QMessageBox.information(self, "预览结果", "没有找到有效的数据记录")
             return
         
         # 创建预览对话框
-        preview_dialog = ExcelPreviewDialog(self, processed_records, excel_path)
+        preview_dialog = ExcelPreviewDialog(self, processed_records, excel_path, col_indices=col_indices)
         result = preview_dialog.exec()
         
         # 如果用户选择了"保存并导入"
@@ -15617,7 +15694,7 @@ class FamilyTreeImportDialog(QDialog):
             if preview_dialog.direct_import:
                 self.accept()  # 关闭导入对话框，触发导入流程
     
-    def _process_excel_rows_direct(self, rows, col_map=None):
+    def _process_excel_rows_direct(self, rows, col_map=None, return_col_indices=False):
         """按列直接导入模式：辈分列 + t1/t2/t3/d列直接对应"""
         if col_map is None:
             saved = self.scene.config_manager.get('ftimport_col_map', {})
@@ -15716,6 +15793,14 @@ class FamilyTreeImportDialog(QDialog):
             }
             processed_records.append(record)
         
+        if return_col_indices:
+            return processed_records, {
+                'generation': gen_idx,
+                't1': t1_idx,
+                't2': t2_idx,
+                't3': t3_idx,
+                'd': d_idx,
+            }
         return processed_records
 
     def _load_settings(self):
