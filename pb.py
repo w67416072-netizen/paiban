@@ -4405,59 +4405,118 @@ class ClearCanvasCommand(UndoCommand):
         )
 
     def execute(self):
-        # 结束正在编辑的文本框
+        # 结束正在编辑的文本框（异常保护，防止阻断后续清空）
         for item in self.all_removed_elements:
             if isinstance(item, VTextItem) and getattr(item, 'is_editing', False) and item.inline_editor:
-                item.inline_editor.finish_editing()
+                try:
+                    item.inline_editor.finish_editing()
+                except Exception as e:
+                    print(f"[ClearCanvas] finish_editing error: {e}")
 
         # 退出当前可能激活的交互模式
-        if self.scene.connection_mode:
-            self.scene.cancel_connection_mode()
-        if getattr(self.scene, 'avatar_connect_mode', False):
-            self.scene.set_avatar_connect_mode(False)
-        if getattr(self.scene, 'align_reference_mode', None):
-            self.scene._cancel_align_reference_mode(silent=True)
+        try:
+            if self.scene.connection_mode:
+                self.scene.cancel_connection_mode()
+            if getattr(self.scene, 'avatar_connect_mode', False):
+                self.scene.set_avatar_connect_mode(False)
+            if getattr(self.scene, 'align_reference_mode', None):
+                self.scene._cancel_align_reference_mode(silent=True)
+        except Exception as e:
+            print(f"[ClearCanvas] cancel mode error: {e}")
+
         self.scene.image_text_binding_mode = False
         self.scene.image_text_source = None
         self.scene.avatar_connect_source = None
         self.scene.binding_source = None
         self.scene.stamping_session = None
+        if hasattr(self.scene, 'exit_all_isolation_modes') and self.scene.is_isolation_active():
+            try:
+                self.scene.exit_all_isolation_modes(silent=True)
+            except Exception as e:
+                print(f"[ClearCanvas] exit isolation error: {e}")
         self.scene._editing_group_asset_id = None
         self.scene._editing_group_items = []
 
+        # 先释放可能悬空的鼠标抓取与焦点，避免 removeItem 后 Qt 报 cannot ungrab mouse without scene
+        grabber = self.scene.mouseGrabberItem() if hasattr(self.scene, 'mouseGrabberItem') else None
+        if grabber is not None:
+            try:
+                grabber.ungrabMouse()
+            except Exception:
+                pass
+        if hasattr(self.scene, 'clearFocus'):
+            self.scene.clearFocus()
         self.scene.clearSelection()
         self.scene.selection_order.clear()
 
         # 1. 移除父子连接线
         for conn in self.removed_connectors:
-            if conn in self.scene.connectors:
-                self.scene.connectors.remove(conn)
-            if conn.scene() is self.scene:
-                self.scene.removeItem(conn)
+            try:
+                if conn in self.scene.connectors:
+                    self.scene.connectors.remove(conn)
+                if conn.scene() is self.scene:
+                    self.scene.removeItem(conn)
+            except Exception as e:
+                print(f"[ClearCanvas] remove connector error: {e}")
 
         # 2. 移除图文连接线与通用连接线
         for conn, pt1, pt2 in self.removed_image_text_connectors:
-            for pt in (pt1, pt2):
-                if pt is not None and conn in getattr(pt, 'connected_lines', []):
-                    pt.connected_lines.remove(conn)
-            if conn in self.scene.image_text_connectors:
-                self.scene.image_text_connectors.remove(conn)
-            if conn.scene() is self.scene:
-                self.scene.removeItem(conn)
+            try:
+                for pt in (pt1, pt2):
+                    if pt is not None and conn in getattr(pt, 'connected_lines', []):
+                        pt.connected_lines.remove(conn)
+                if conn in self.scene.image_text_connectors:
+                    self.scene.image_text_connectors.remove(conn)
+                if conn.scene() is self.scene:
+                    self.scene.removeItem(conn)
+            except Exception as e:
+                print(f"[ClearCanvas] remove image_text_connector error: {e}")
 
         # 3. 移除独立连接点
         for pt in self.removed_free_points:
-            if pt in self.scene.free_connection_points:
-                self.scene.free_connection_points.remove(pt)
-            if pt.scene() is self.scene:
-                self.scene.removeItem(pt)
+            try:
+                if pt in self.scene.free_connection_points:
+                    self.scene.free_connection_points.remove(pt)
+                if pt.scene() is self.scene:
+                    self.scene.removeItem(pt)
+            except Exception as e:
+                print(f"[ClearCanvas] remove free_point error: {e}")
 
         # 4. 移除所有根元素（子元素会随根元素一起脱离场景并保持层级引用）
         for item, parent_item, _local_pos in self.removed_roots:
-            if parent_item is not None:
-                item.setParentItem(None)
-            if item.scene() is self.scene:
-                self.scene.removeItem(item)
+            try:
+                if parent_item is not None:
+                    item.setParentItem(None)
+                if item.scene() is self.scene:
+                    if self.scene.mouseGrabberItem() is item:
+                        item.ungrabMouse()
+                    self.scene.removeItem(item)
+            except Exception as e:
+                print(f"[ClearCanvas] remove root error: {e}")
+
+        # 4b. 兜底清理：未勾选保留锁定图片时，确保场景不残留任何 BaseElement、连线、连接点或孤立子图层
+        self._extra_removed_elements = []
+        if not self.keep_locked_images:
+            for leftover in list(self.scene.items()):
+                if isinstance(leftover, BaseElement):
+                    parent_el = leftover.parentItem() if isinstance(leftover.parentItem(), BaseElement) else None
+                    self._extra_removed_elements.append((leftover, parent_el, QPointF(leftover.pos())))
+                    if leftover.parentItem() is not None:
+                        leftover.setParentItem(None)
+                    if leftover.scene() is self.scene:
+                        self.scene.removeItem(leftover)
+                elif isinstance(leftover, (VConnector, VImageTextConnector, VGenericConnector, ConnectionPoint)):
+                    if leftover.parentItem() is not None:
+                        leftover.setParentItem(None)
+                    if leftover.scene() is self.scene:
+                        self.scene.removeItem(leftover)
+                elif isinstance(leftover, (SmoothPixmapItem, QGraphicsSimpleTextItem)) and leftover.parentItem() is None:
+                    if leftover.scene() is self.scene:
+                        self.scene.removeItem(leftover)
+            self.scene.connectors.clear()
+            self.scene.image_text_connectors.clear()
+            if hasattr(self.scene, 'free_connection_points'):
+                self.scene.free_connection_points.clear()
 
         # 5. 可选清除所有辅助线
         if self.clear_guides:
@@ -4470,10 +4529,12 @@ class ClearCanvasCommand(UndoCommand):
         self.scene._image_top_edge_snap_indicator = None
         self.scene._hover_perp_guide = None
         self.scene.update()
+        for v in self.scene.views():
+            v.viewport().update()
 
     def undo(self):
         # 1. 恢复所有根元素及其子元素
-        for item, parent_item, local_pos in self.removed_roots:
+        for item, parent_item, local_pos in self.removed_roots + getattr(self, '_extra_removed_elements', []):
             if parent_item is not None and parent_item.scene() is self.scene:
                 item.setParentItem(parent_item)
                 item.setPos(local_pos)
@@ -5571,7 +5632,7 @@ class BaseElement(QGraphicsItem):
         if event.button() == Qt.MouseButton.LeftButton:
             scene = self.scene()
             if scene is None:
-                super().mouseReleaseEvent(event)
+                event.accept()
                 return
             
             # 隐藏临时对齐辅助线
@@ -8658,6 +8719,8 @@ class NavigatorWidget(QWidget):
         return world
 
     def _render_thumb(self):
+        if hasattr(self, 'view') and self.view and self.view.scene() and self.view.scene() is not self.scene:
+            self.scene = self.view.scene()
         if not self.scene:
             return
         sr = self._compute_world_rect()
@@ -12253,8 +12316,110 @@ class LayoutScene(QGraphicsScene):
         if self.is_isolation_active():
             self.isolation_manager.sync_permissions_and_visuals()
 
+    def destroy_all_canvas_objects(self, clear_guides=False):
+        """彻底销毁当前画布上的所有图元对象（调用 QGraphicsScene.clear() 物理销毁）"""
+        # 1. 先结束并销毁正在编辑的文本框及其定时器
+        for item in list(self.items()):
+            if isinstance(item, VTextItem):
+                if hasattr(item, '_cursor_timer') and item._cursor_timer.isActive():
+                    item._cursor_timer.stop()
+                if getattr(item, 'inline_editor', None) is not None:
+                    try:
+                        if getattr(item, 'is_editing', False):
+                            item.inline_editor.finish_editing()
+                        item.inline_editor.hide()
+                        item.inline_editor.deleteLater()
+                    except Exception:
+                        pass
+                    item.inline_editor = None
+                item.is_editing = False
+
+        # 2. 退出所有交互模式与隔离模式
+        try:
+            if self.connection_mode:
+                self.cancel_connection_mode()
+            if getattr(self, 'avatar_connect_mode', False):
+                self.set_avatar_connect_mode(False)
+            if getattr(self, 'align_reference_mode', None):
+                self._cancel_align_reference_mode(silent=True)
+            if hasattr(self, 'exit_all_isolation_modes') and self.is_isolation_active():
+                self.exit_all_isolation_modes(silent=True)
+        except Exception as e:
+            print(f"[DestroyCanvas] cancel mode error: {e}")
+
+        # 3. 释放鼠标抓取、焦点与视图临时引用
+        grabber = self.mouseGrabberItem() if hasattr(self, 'mouseGrabberItem') else None
+        if grabber is not None:
+            try:
+                grabber.ungrabMouse()
+            except Exception:
+                pass
+        if hasattr(self, 'clearFocus'):
+            self.clearFocus()
+        self.clearSelection()
+
+        for v in self.views():
+            for attr, val in (
+                ('_marquee_clicked_connector', None),
+                ('_pending_perp_guide', None),
+                ('_pending_perp_items', []),
+                ('_guide_preview', None),
+                ('_hovered_isolation_btn', None),
+            ):
+                if hasattr(v, attr):
+                    setattr(v, attr, val)
+
+        # 4. 若需保留辅助线，先记录坐标（scene.clear() 会物理销毁所有旧图元）
+        saved_guides = []
+        if not clear_guides:
+            for g in list(self.guides):
+                saved_guides.append((g.orientation, g.pos_value, g.isVisible()))
+
+        # 5. 物理销毁场景内所有 QGraphicsItem 对象
+        self.clear()
+
+        # 6. 重置场景内部引用与撤销栈
+        self.connectors.clear()
+        self.image_text_connectors.clear()
+        if hasattr(self, 'free_connection_points'):
+            self.free_connection_points.clear()
+        self.guides.clear()
+        self.selection_order.clear()
+        self._snap_guides.clear()
+        self._selected_guide = None
+        self._temp_alignment_guide = None
+        self._hover_perp_guide = None
+        self._avatar_hover_target = None
+        self.avatar_connect_source = None
+        self.connection_source_point = None
+        self.binding_source = None
+        self.image_text_binding_mode = False
+        self.image_text_source = None
+        self.stamping_session = None
+        self._horizontal_move_lock_y = {}
+        self._horizontal_move_lock_x = {}
+        self._horizontal_move_lock_owner = None
+        self._horizontal_move_owner_right_x = None
+        self._image_right_edge_snap_indicator = None
+        self._image_top_edge_snap_indicator = None
+        self._editing_group_asset_id = None
+        self._editing_group_items = []
+        self.undo_stack.clear()
+
+        # 7. 重建干净的辅助线
+        for ori, pos_val, vis in saved_guides:
+            g = self.add_guide(ori, pos_val)
+            g.setVisible(vis)
+
+        self.update()
+        for v in self.views():
+            v.viewport().update()
+        return True
+
     def clear_canvas_with_undo(self, keep_locked_images=False, clear_guides=False):
-        """清空当前画布上的所有元素、连线与连接点，并推入撤销栈"""
+        """清空当前画布：未保留锁定图片时彻底销毁全部画布对象；保留锁定图片时走可撤销移除"""
+        if not keep_locked_images:
+            return self.destroy_all_canvas_objects(clear_guides=clear_guides)
         cmd = ClearCanvasCommand(
             self,
             keep_locked_images=keep_locked_images,
@@ -19614,7 +19779,7 @@ class MainWindow(QMainWindow):
         msg_box.setText(
             f"确定要清空{current_doc_name}上的所有内容吗？\n\n"
             f"当前包含：{text_count} 个文字、{image_count} 张图片、{conn_count} 条连线。\n"
-            f"（清空后可随时按 Ctrl+Z 撤销恢复）"
+            f"（全清将彻底销毁画布对象，不可撤销；若勾选保留锁定图片则支持 Ctrl+Z 撤销）"
         )
         btn_clear = msg_box.addButton("清空画布", QMessageBox.ButtonRole.AcceptRole)
         btn_cancel = msg_box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
@@ -19639,7 +19804,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'navigator'):
             self.navigator.force_refresh()
         if cleared:
-            self.status_bar.showMessage(f"已清空{current_doc_name}（按 Ctrl+Z 可撤销恢复）", 4000)
+            self._last_selected_images = []
+            msg_tip = f"已清空{current_doc_name}（按 Ctrl+Z 可撤销恢复）" if keep_locked else f"已彻底清空并销毁{current_doc_name}上的所有对象"
+            self.status_bar.showMessage(msg_tip, 4000)
         else:
             self.status_bar.showMessage("没有需要清空的元素", 3000)
     
