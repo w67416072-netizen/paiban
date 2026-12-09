@@ -4586,6 +4586,52 @@ class ClearCanvasCommand(UndoCommand):
         self.scene.update()
 
 
+class DestroyClearCanvasCommand(UndoCommand):
+    """物理销毁式清空画布命令：清空时调用 scene.clear() 彻底销毁旧对象，按 Ctrl+Z 时从纯数据快照全新重建"""
+    def __init__(self, scene, clear_guides=False):
+        super().__init__(scene)
+        self.clear_guides = bool(clear_guides)
+        self.snapshot = ProjectData.scene_to_dict(scene, quiet=True)
+        self.saved_guides = [
+            (g.orientation, g.pos_value, g.isVisible())
+            for g in list(getattr(scene, 'guides', []))
+        ]
+
+    def execute(self):
+        self.scene.destroy_all_canvas_objects(
+            clear_guides=self.clear_guides,
+            clear_undo_stack=False
+        )
+
+    def undo(self):
+        # ProjectData.load_scene 会清空 scene.undo_stack 与 guides，需先保存并在重建后恢复
+        saved_cmds = list(self.scene.undo_stack.commands)
+        saved_idx = self.scene.undo_stack.current_index
+        guides_to_restore = (
+            list(self.saved_guides)
+            if self.clear_guides
+            else [(g.orientation, g.pos_value, g.isVisible()) for g in list(getattr(self.scene, 'guides', []))]
+        )
+
+        # 清空可能残留的旧辅助线列表再重建
+        self.scene.guides.clear()
+        self.scene._snap_guides.clear()
+        self.scene._selected_guide = None
+
+        ProjectData.load_scene(self.scene, self.snapshot)
+
+        for ori, pos_val, vis in guides_to_restore:
+            g = self.scene.add_guide(ori, pos_val)
+            g.setVisible(vis)
+
+        self.scene.undo_stack.commands = saved_cmds
+        self.scene.undo_stack.current_index = saved_idx
+        self.scene.sync_connectors_visibility()
+        self.scene.update()
+        for v in self.scene.views():
+            v.viewport().update()
+
+
 class UndoStack:
     """撤销栈管理器"""
     def __init__(self, max_size=50):
@@ -12316,7 +12362,7 @@ class LayoutScene(QGraphicsScene):
         if self.is_isolation_active():
             self.isolation_manager.sync_permissions_and_visuals()
 
-    def destroy_all_canvas_objects(self, clear_guides=False):
+    def destroy_all_canvas_objects(self, clear_guides=False, clear_undo_stack=True):
         """彻底销毁当前画布上的所有图元对象（调用 QGraphicsScene.clear() 物理销毁）"""
         # 1. 先结束并销毁正在编辑的文本框及其定时器
         for item in list(self.items()):
@@ -12404,7 +12450,8 @@ class LayoutScene(QGraphicsScene):
         self._image_top_edge_snap_indicator = None
         self._editing_group_asset_id = None
         self._editing_group_items = []
-        self.undo_stack.clear()
+        if clear_undo_stack:
+            self.undo_stack.clear()
 
         # 7. 重建干净的辅助线
         for ori, pos_val, vis in saved_guides:
@@ -12417,9 +12464,17 @@ class LayoutScene(QGraphicsScene):
         return True
 
     def clear_canvas_with_undo(self, keep_locked_images=False, clear_guides=False):
-        """清空当前画布：未保留锁定图片时彻底销毁全部画布对象；保留锁定图片时走可撤销移除"""
+        """清空当前画布：未保留锁定图片时拍下纯数据快照并物理销毁全部对象（支持 Ctrl+Z 重建恢复）；保留锁定图片时走常规移除"""
         if not keep_locked_images:
-            return self.destroy_all_canvas_objects(clear_guides=clear_guides)
+            has_content = any(
+                isinstance(it, (BaseElement, VConnector, VImageTextConnector, VGenericConnector, ConnectionPoint))
+                for it in self.items()
+            ) or (clear_guides and bool(getattr(self, 'guides', [])))
+            if not has_content:
+                return False
+            cmd = DestroyClearCanvasCommand(self, clear_guides=clear_guides)
+            self.undo_stack.push_and_execute(cmd)
+            return True
         cmd = ClearCanvasCommand(
             self,
             keep_locked_images=keep_locked_images,
@@ -14947,17 +15002,17 @@ class ExcelPreviewDialog(QDialog):
         toolbar.addStretch()
 
         btn_auto_height = QPushButton("自动适配行高")
-        btn_auto_height.setFixedWidth(96)
+        btn_auto_height.setMinimumWidth(116)
         btn_auto_height.clicked.connect(self._sync_row_heights)
         toolbar.addWidget(btn_auto_height)
 
         btn_add_row = QPushButton("+ 添加行")
-        btn_add_row.setFixedWidth(80)
+        btn_add_row.setMinimumWidth(88)
         btn_add_row.clicked.connect(self._add_row)
         toolbar.addWidget(btn_add_row)
 
         btn_delete_row = QPushButton("- 删除行")
-        btn_delete_row.setFixedWidth(80)
+        btn_delete_row.setMinimumWidth(88)
         btn_delete_row.clicked.connect(self._delete_row)
         toolbar.addWidget(btn_delete_row)
 
@@ -14995,7 +15050,8 @@ class ExcelPreviewDialog(QDialog):
         formula_bar.addWidget(self.formula_edit, 1)
 
         self.btn_toggle_formula = QPushButton("展开")
-        self.btn_toggle_formula.setFixedSize(46, 28)
+        self.btn_toggle_formula.setMinimumSize(64, 28)
+        self.btn_toggle_formula.setStyleSheet("QPushButton { padding: 4px 10px; }")
         self.btn_toggle_formula.setToolTip("展开或收起顶部编辑栏高度")
         self.btn_toggle_formula.clicked.connect(self._toggle_formula_bar_height)
         formula_bar.addWidget(self.btn_toggle_formula, 0, Qt.AlignmentFlag.AlignTop)
@@ -19779,7 +19835,7 @@ class MainWindow(QMainWindow):
         msg_box.setText(
             f"确定要清空{current_doc_name}上的所有内容吗？\n\n"
             f"当前包含：{text_count} 个文字、{image_count} 张图片、{conn_count} 条连线。\n"
-            f"（全清将彻底销毁画布对象，不可撤销；若勾选保留锁定图片则支持 Ctrl+Z 撤销）"
+            f"（清空后可随时按 Ctrl+Z 撤销恢复）"
         )
         btn_clear = msg_box.addButton("清空画布", QMessageBox.ButtonRole.AcceptRole)
         btn_cancel = msg_box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
@@ -19805,8 +19861,7 @@ class MainWindow(QMainWindow):
             self.navigator.force_refresh()
         if cleared:
             self._last_selected_images = []
-            msg_tip = f"已清空{current_doc_name}（按 Ctrl+Z 可撤销恢复）" if keep_locked else f"已彻底清空并销毁{current_doc_name}上的所有对象"
-            self.status_bar.showMessage(msg_tip, 4000)
+            self.status_bar.showMessage(f"已清空{current_doc_name}（按 Ctrl+Z 可撤销恢复）", 4000)
         else:
             self.status_bar.showMessage("没有需要清空的元素", 3000)
     
